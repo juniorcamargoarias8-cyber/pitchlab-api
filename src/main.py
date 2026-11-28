@@ -100,11 +100,8 @@ def _enriquecer_mercados(
 def _calcular_prediccion_completa(liga: str, local: str, visita: str, ultimos_n: int = 0):
     """Ejecuta el motor híbrido (Poisson calibrado + Machine Learning) para un encuentro."""
     df = cargar_datos_liga(liga)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        fut_l = executor.submit(obtener_perfil_completo_equipo, df, local, True, ultimos_n)
-        fut_v = executor.submit(obtener_perfil_completo_equipo, df, visita, False, ultimos_n)
-        stats_l = fut_l.result()
-        stats_v = fut_v.result()
+    stats_l = obtener_perfil_completo_equipo(df, local, True, ultimos_n)
+    stats_v = obtener_perfil_completo_equipo(df, visita, False, ultimos_n)
 
     if not stats_l or not stats_v:
         return None
@@ -182,11 +179,12 @@ def _registrar_cartelera_en_segundo_plano(partidos: list):
 
 
 def _tarea_arranque_asincrona():
-    """Evita bloquear el arranque del servidor y las primeras peticiones HTTP."""
+    """Precalienta cartelera, auditoría y ticket óptimo sin bloquear el arranque HTTP."""
     try:
         partidos_hoy = obtener_cartelera_hoy(cargar_datos_liga)
         auditar_y_recalibrar()
         _registrar_cartelera_en_segundo_plano(partidos_hoy)
+        generar_ticket_optimo()
     except Exception:
         pass
 
@@ -233,6 +231,7 @@ def listar_cartelera_hoy(background_tasks: BackgroundTasks, fecha: str = None):
     partidos = obtener_cartelera_hoy(cargar_datos_liga, fecha)
     background_tasks.add_task(auditar_y_recalibrar)
     background_tasks.add_task(_registrar_cartelera_en_segundo_plano, partidos)
+    background_tasks.add_task(generar_ticket_optimo, fecha)
     return {"partidos": partidos}
 
 
@@ -254,7 +253,7 @@ def generar_ticket_optimo(fecha: str = None):
             return payload_cacheado
 
     partidos = obtener_cartelera_hoy(cargar_datos_liga, fecha)
-    pendientes = [p for p in partidos if not p.get("completado")][:18]
+    pendientes = [p for p in partidos if not p.get("completado")][:12]
 
     def _evaluar_uno(p: dict) -> dict | None:
         try:
@@ -303,7 +302,7 @@ def generar_ticket_optimo(fecha: str = None):
             return None
 
     candidatos = []
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:
         futuros = [executor.submit(_evaluar_uno, p) for p in pendientes]
         for fut in as_completed(futuros):
             item = fut.result()
