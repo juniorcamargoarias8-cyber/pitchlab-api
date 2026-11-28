@@ -25,6 +25,8 @@ from src.domain.poisson_engine import generar_prediccion_2026
 
 _CACHE_TICKET_OPTIMO: dict[str, tuple[float, dict]] = {}
 _TTL_TICKET_SEGUNDOS = 900  # 15 minutos
+_LOCK_TICKET_OPTIMO = threading.Lock()
+_EN_CURSO_TICKET_OPTIMO: dict[str, threading.Event] = {}
 
 
 def _evaluar_riesgo_visita_cero(stats_l: dict, stats_v: dict, esperados: dict) -> str | None:
@@ -218,7 +220,8 @@ def refrescar_cache(incluir_ml: bool = False, x_api_key: str = Header(default=""
         raise HTTPException(status_code=401, detail="Clave inválida")
 
     eliminados = refrescar_cache_temporada_actual(incluir_ml=incluir_ml)
-    _CACHE_TICKET_OPTIMO.clear()
+    with _LOCK_TICKET_OPTIMO:
+        _CACHE_TICKET_OPTIMO.clear()
     return {
         "status": "ok",
         "archivos_eliminados": eliminados,
@@ -247,112 +250,138 @@ def generar_ticket_optimo(fecha: str = None):
     clave_fecha = (fecha or "").strip() or "hoy"
     ahora = time.time()
 
-    if clave_fecha in _CACHE_TICKET_OPTIMO:
-        ts, payload_cacheado = _CACHE_TICKET_OPTIMO[clave_fecha]
-        if (ahora - ts) < _TTL_TICKET_SEGUNDOS:
-            return payload_cacheado
+    evento_espera = None
+    es_calculador = False
+    with _LOCK_TICKET_OPTIMO:
+        if clave_fecha in _CACHE_TICKET_OPTIMO:
+            ts, payload_cacheado = _CACHE_TICKET_OPTIMO[clave_fecha]
+            if (ahora - ts) < _TTL_TICKET_SEGUNDOS:
+                return payload_cacheado
+        if clave_fecha in _EN_CURSO_TICKET_OPTIMO:
+            evento_espera = _EN_CURSO_TICKET_OPTIMO[clave_fecha]
+        else:
+            evento_espera = threading.Event()
+            _EN_CURSO_TICKET_OPTIMO[clave_fecha] = evento_espera
+            es_calculador = True
 
-    partidos = obtener_cartelera_hoy(cargar_datos_liga, fecha)
-    pendientes = [p for p in partidos if not p.get("completado")][:12]
-
-    def _evaluar_uno(p: dict) -> dict | None:
-        try:
-            liga = p["liga"]
-            local = p["local_csv"]
-            visita = p["visita_csv"]
-            res = _calcular_prediccion_completa(liga, local, visita, ultimos_n=0)
-            if not res:
-                return None
-
-            # Descartar partidos donde ambos clubes tienen muestra sintética
-            if res["stats_local"].get("pj", 1) == 0 and res["stats_visita"].get("pj", 1) == 0:
-                return None
-
-            # Buscar mercado sin alerta y con cuota competitiva (>= 1.32) evitando cuotas muy bajas
-            mejor_pick = None
-            for m in res["mercados"]:
-                prob = m["probabilidad"]
-                nom = m["mercado"].lower()
-                cuota_est = m.get("cuota_minima_ev") or (round(100.0 / prob, 2) if prob > 0 else 0)
-                if (
-                    not m.get("alerta")
-                    and 62.0 <= prob <= 82.0
-                    and cuota_est >= 1.32
-                    and "12 (" not in nom
-                ):
-                    mejor_pick = {**m, "cuota_estimada": cuota_est}
-                    break
-
-            if not mejor_pick:
-                return None
-
-            return {
-                "partido": f"{p['local_display']} vs {p['visita_display']}",
-                "local_csv": local,
-                "visita_csv": visita,
-                "liga": liga,
-                "hora_utc": p.get("hora_utc", ""),
-                "mercado": mejor_pick["mercado"],
-                "probabilidad": mejor_pick["probabilidad"],
-                "cuota_estimada": mejor_pick["cuota_estimada"],
-                "perfil_ticket": mejor_pick.get("perfil_ticket", "ESTANDAR"),
-                "marcador_previsto": res["esperados"]["marcador_probable"],
-            }
-        except Exception:
-            return None
-
-    candidatos = []
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futuros = [executor.submit(_evaluar_uno, p) for p in pendientes]
-        for fut in as_completed(futuros):
-            item = fut.result()
-            if item:
-                candidatos.append(item)
-
-    candidatos.sort(key=lambda x: x["probabilidad"], reverse=True)
-
-    def _armar_combo(lista_picks: list, max_legs: int):
-        seleccionados = []
-        conteo_cat = {"goles": 0, "corners": 0, "tiros": 0, "resultado": 0}
-        for item in lista_picks:
-            nom = item["mercado"].lower()
-            cat = (
-                "corners" if "córner" in nom
-                else "tiros" if "tiros" in nom
-                else "goles" if ("gol" in nom or "btts" in nom)
-                else "resultado"
-            )
-            if conteo_cat[cat] >= 2:
-                continue
-            conteo_cat[cat] += 1
-            seleccionados.append(item)
-            if len(seleccionados) == max_legs:
-                break
-
-        if not seleccionados:
-            return None
-
-        prob_conjunta = 1.0
-        cuota_total = 1.0
-        for s in seleccionados:
-            prob_conjunta *= (s["probabilidad"] / 100.0)
-            cuota_total *= s["cuota_estimada"]
-
+    if not es_calculador:
+        evento_espera.wait(timeout=25)
+        with _LOCK_TICKET_OPTIMO:
+            if clave_fecha in _CACHE_TICKET_OPTIMO:
+                return _CACHE_TICKET_OPTIMO[clave_fecha][1]
         return {
-            "selecciones": seleccionados,
-            "probabilidad_conjunta": round(prob_conjunta * 100, 1),
-            "cuota_combinada_est": round(cuota_total, 2),
+            "total_analizados": 0,
+            "ticket_seguro_2": None,
+            "ticket_seguro_3": None,
+            "ticket_equilibrado_4": None,
         }
 
-    resultado = {
-        "total_analizados": len(candidatos),
-        "ticket_seguro_2": _armar_combo(candidatos, 2),
-        "ticket_seguro_3": _armar_combo(candidatos, 3),
-        "ticket_equilibrado_4": _armar_combo(candidatos, 4),
-    }
+    try:
+        partidos = obtener_cartelera_hoy(cargar_datos_liga, fecha)
+        pendientes = [p for p in partidos if not p.get("completado")][:12]
 
-    _CACHE_TICKET_OPTIMO[clave_fecha] = (ahora, resultado)
-    return resultado
+        def _evaluar_uno(p: dict) -> dict | None:
+            try:
+                liga = p["liga"]
+                local = p["local_csv"]
+                visita = p["visita_csv"]
+                res = _calcular_prediccion_completa(liga, local, visita, ultimos_n=0)
+                if not res:
+                    return None
+
+                if res["stats_local"].get("pj", 1) == 0 and res["stats_visita"].get("pj", 1) == 0:
+                    return None
+
+                mejor_pick = None
+                for m in res["mercados"]:
+                    prob = m["probabilidad"]
+                    nom = m["mercado"].lower()
+                    cuota_est = m.get("cuota_minima_ev") or (round(100.0 / prob, 2) if prob > 0 else 0)
+                    if (
+                        not m.get("alerta")
+                        and 62.0 <= prob <= 82.0
+                        and cuota_est >= 1.32
+                        and "12 (" not in nom
+                    ):
+                        mejor_pick = {**m, "cuota_estimada": cuota_est}
+                        break
+
+                if not mejor_pick:
+                    return None
+
+                return {
+                    "partido": f"{p['local_display']} vs {p['visita_display']}",
+                    "local_csv": local,
+                    "visita_csv": visita,
+                    "liga": liga,
+                    "hora_utc": p.get("hora_utc", ""),
+                    "mercado": mejor_pick["mercado"],
+                    "probabilidad": mejor_pick["probabilidad"],
+                    "cuota_estimada": mejor_pick["cuota_estimada"],
+                    "perfil_ticket": mejor_pick.get("perfil_ticket", "ESTANDAR"),
+                    "marcador_previsto": res["esperados"]["marcador_probable"],
+                }
+            except Exception:
+                return None
+
+        candidatos = []
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futuros = [executor.submit(_evaluar_uno, p) for p in pendientes]
+            for fut in as_completed(futuros):
+                item = fut.result()
+                if item:
+                    candidatos.append(item)
+
+        candidatos.sort(key=lambda x: x["probabilidad"], reverse=True)
+
+        def _armar_combo(lista_picks: list, max_legs: int):
+            seleccionados = []
+            conteo_cat = {"goles": 0, "corners": 0, "tiros": 0, "resultado": 0}
+            for item in lista_picks:
+                nom = item["mercado"].lower()
+                cat = (
+                    "corners" if "córner" in nom
+                    else "tiros" if "tiros" in nom
+                    else "goles" if ("gol" in nom or "btts" in nom)
+                    else "resultado"
+                )
+                if conteo_cat[cat] >= 2:
+                    continue
+                conteo_cat[cat] += 1
+                seleccionados.append(item)
+                if len(seleccionados) == max_legs:
+                    break
+
+            if not seleccionados:
+                return None
+
+            prob_conjunta = 1.0
+            cuota_total = 1.0
+            for s in seleccionados:
+                prob_conjunta *= (s["probabilidad"] / 100.0)
+                cuota_total *= s["cuota_estimada"]
+
+            return {
+                "selecciones": seleccionados,
+                "probabilidad_conjunta": round(prob_conjunta * 100, 1),
+                "cuota_combinada_est": round(cuota_total, 2),
+            }
+
+        resultado = {
+            "total_analizados": len(candidatos),
+            "ticket_seguro_2": _armar_combo(candidatos, 2),
+            "ticket_seguro_3": _armar_combo(candidatos, 3),
+            "ticket_equilibrado_4": _armar_combo(candidatos, 4),
+        }
+
+        with _LOCK_TICKET_OPTIMO:
+            _CACHE_TICKET_OPTIMO[clave_fecha] = (time.time(), resultado)
+        return resultado
+    finally:
+        with _LOCK_TICKET_OPTIMO:
+            ev = _EN_CURSO_TICKET_OPTIMO.pop(clave_fecha, None)
+            if ev:
+                ev.set()
 
 
 @app.get("/api/cerebro")

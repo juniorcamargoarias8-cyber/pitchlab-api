@@ -1052,6 +1052,8 @@
     let catActual = 'todos';
     let prediccionData = null;
     const partidosCartelera = [];
+    let cargandoTicket = false;
+    let abortTicketController = null;
 
     function urlSegura(url) {
         if (!url) return '';
@@ -1100,6 +1102,8 @@
         document.querySelectorAll('.date-pill').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         fechaSeleccionada = fStr;
+        if (abortTicketController) abortTicketController.abort();
+        cargandoTicket = false;
         document.getElementById('ticketsPanel').style.display = 'none';
         cargarCartelera(fStr);
     }
@@ -1108,10 +1112,20 @@
         const panel = document.getElementById('ticketsPanel');
         const body = document.getElementById('ticketsBody');
         panel.style.display = 'block';
+
+        if (cargandoTicket && abortTicketController) {
+            abortTicketController.abort();
+        }
+
+        cargandoTicket = true;
+        abortTicketController = new AbortController();
         body.innerHTML = `<div class="loader" style="grid-column:1/-1;">Analizando partidos pendientes y cruzando probabilidades óptimas Betano...</div>`;
 
         try {
-            const res = await fetch(`/api/ticket-optimo?fecha=${encodeURIComponent(fechaSeleccionada)}`);
+            const res = await fetch(
+                `/api/ticket-optimo?fecha=${encodeURIComponent(fechaSeleccionada)}`,
+                { signal: abortTicketController.signal }
+            );
             const data = await res.json();
 
             const renderTicket = (titulo, combo) => {
@@ -1147,7 +1161,10 @@
                 renderTicket('🛡️ Ticket Conservador (3 Selecciones)', data.ticket_seguro_3) +
                 renderTicket('⚖️ Ticket Equilibrado (4 Selecciones)', data.ticket_equilibrado_4);
         } catch (e) {
+            if (e.name === 'AbortError') return;
             body.innerHTML = `<div class="loader" style="grid-column:1/-1;">Error al generar el ticket combinado.</div>`;
+        } finally {
+            cargandoTicket = false;
         }
     }
 
