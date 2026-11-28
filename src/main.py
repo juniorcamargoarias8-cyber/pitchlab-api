@@ -1,7 +1,7 @@
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Header
 from fastapi.responses import HTMLResponse
@@ -265,7 +265,7 @@ def generar_ticket_optimo(fecha: str = None):
             es_calculador = True
 
     if not es_calculador:
-        evento_espera.wait(timeout=25)
+        evento_espera.wait(timeout=20)
         with _LOCK_TICKET_OPTIMO:
             if clave_fecha in _CACHE_TICKET_OPTIMO:
                 return _CACHE_TICKET_OPTIMO[clave_fecha][1]
@@ -278,7 +278,7 @@ def generar_ticket_optimo(fecha: str = None):
 
     try:
         partidos = obtener_cartelera_hoy(cargar_datos_liga, fecha)
-        pendientes = [p for p in partidos if not p.get("completado")][:8]
+        pendientes = [p for p in partidos if not p.get("completado")][:5]
 
         def _evaluar_uno(p: dict) -> dict | None:
             try:
@@ -328,9 +328,12 @@ def generar_ticket_optimo(fecha: str = None):
         with ThreadPoolExecutor(max_workers=2) as executor:
             futuros = [executor.submit(_evaluar_uno, p) for p in pendientes]
             for fut in as_completed(futuros):
-                item = fut.result()
-                if item:
-                    candidatos.append(item)
+                try:
+                    item = fut.result(timeout=8)
+                    if item:
+                        candidatos.append(item)
+                except FuturesTimeoutError:
+                    continue
 
         candidatos.sort(key=lambda x: x["probabilidad"], reverse=True)
 
