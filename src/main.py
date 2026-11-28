@@ -278,7 +278,7 @@ def generar_ticket_optimo(fecha: str = None):
 
     try:
         partidos = obtener_cartelera_hoy(cargar_datos_liga, fecha)
-        pendientes = [p for p in partidos if not p.get("completado")][:12]
+        pendientes = [p for p in partidos if not p.get("completado")][:8]
 
         def _evaluar_uno(p: dict) -> dict | None:
             try:
@@ -299,8 +299,8 @@ def generar_ticket_optimo(fecha: str = None):
                     cuota_est = m.get("cuota_minima_ev") or (round(100.0 / prob, 2) if prob > 0 else 0)
                     if (
                         not m.get("alerta")
-                        and 62.0 <= prob <= 82.0
-                        and cuota_est >= 1.32
+                        and 58.0 <= prob <= 88.0
+                        and cuota_est >= 1.22
                         and "12 (" not in nom
                     ):
                         mejor_pick = {**m, "cuota_estimada": cuota_est}
