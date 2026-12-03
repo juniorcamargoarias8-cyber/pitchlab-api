@@ -51,6 +51,36 @@ def _evaluar_riesgo_visita_cero(stats_l: dict, stats_v: dict, esperados: dict) -
     return None
 
 
+def _evaluar_contexto_fatiga_y_forma(stats_l: dict, stats_v: dict) -> str | None:
+    """Genera alerta si hay fatiga marcada o brecha importante de descanso/forma ponderada."""
+    desc_l = stats_l.get("descanso") or {}
+    desc_v = stats_v.get("descanso") or {}
+    dl = desc_l.get("dias_descanso")
+    dv = desc_v.get("dias_descanso")
+
+    avisos = []
+    if desc_l.get("estado_fatiga") == "FATIGA_ALTA" and dl is not None:
+        avisos.append(f"{stats_l.get('equipo')} con {dl}d de descanso")
+    if desc_v.get("estado_fatiga") == "FATIGA_ALTA" and dv is not None:
+        avisos.append(f"{stats_v.get('equipo')} con {dv}d de descanso")
+
+    if dl is not None and dv is not None and abs(dl - dv) >= 3:
+        if dl < dv:
+            avisos.append(f"ventaja de descanso para {stats_v.get('equipo')} (+{dv - dl}d)")
+        else:
+            avisos.append(f"ventaja de descanso para {stats_l.get('equipo')} (+{dl - dv}d)")
+
+    forma_l = (stats_l.get("forma_ponderada") or {}).get("indice_forma_ajustada")
+    forma_v = (stats_v.get("forma_ponderada") or {}).get("indice_forma_ajustada")
+    if forma_l is not None and forma_v is not None and abs(forma_l - forma_v) >= 25.0:
+        lider = stats_l.get("equipo") if forma_l > forma_v else stats_v.get("equipo")
+        avisos.append(f"forma ajustada superior en {lider} ({max(forma_l, forma_v)}% vs {min(forma_l, forma_v)}%)")
+
+    if not avisos:
+        return None
+    return "Contexto físico/forma: " + "; ".join(avisos) + "."
+
+
 def _enriquecer_mercados(
     probs_ordenadas: list[dict],
     stats_l: dict,
@@ -99,11 +129,18 @@ def _enriquecer_mercados(
     return enriquecidos
 
 
-def _calcular_prediccion_completa(liga: str, local: str, visita: str, ultimos_n: int = 0):
+def _calcular_prediccion_completa(
+    liga: str,
+    local: str,
+    visita: str,
+    ultimos_n: int = 0,
+    fecha_partido: str | None = None,
+):
     """Ejecuta el motor híbrido (Poisson calibrado + Machine Learning) para un encuentro."""
     df = cargar_datos_liga(liga)
-    stats_l = obtener_perfil_completo_equipo(df, local, True, ultimos_n)
-    stats_v = obtener_perfil_completo_equipo(df, visita, False, ultimos_n)
+    fecha_ref = fecha_partido.strip() if fecha_partido and fecha_partido.strip() else None
+    stats_l = obtener_perfil_completo_equipo(df, local, True, ultimos_n, fecha_referencia=fecha_ref)
+    stats_v = obtener_perfil_completo_equipo(df, visita, False, ultimos_n, fecha_referencia=fecha_ref)
 
     if not stats_l or not stats_v:
         return None
@@ -141,6 +178,10 @@ def _calcular_prediccion_completa(liga: str, local: str, visita: str, ultimos_n:
     if alerta_visita:
         claves["alerta_riesgo_visita"] = alerta_visita
 
+    alerta_contexto = _evaluar_contexto_fatiga_y_forma(stats_l, stats_v)
+    if alerta_contexto:
+        claves["alerta_contexto_fisico_forma"] = alerta_contexto
+
     mercados_enriquecidos = _enriquecer_mercados(
         probs_ordenadas,
         stats_l,
@@ -171,7 +212,7 @@ def _registrar_cartelera_en_segundo_plano(partidos: list):
             visita = p["visita_csv"]
             fecha = (p.get("hora_utc") or "")[:10]
 
-            res = _calcular_prediccion_completa(liga, local, visita, ultimos_n=0)
+            res = _calcular_prediccion_completa(liga, local, visita, ultimos_n=0, fecha_partido=fecha or None)
             if res:
                 registrar_prediccion(liga, local, visita, res["esperados"], res["mercados"], fecha)
             else:
@@ -285,7 +326,8 @@ def generar_ticket_optimo(fecha: str = None):
                 liga = p["liga"]
                 local = p["local_csv"]
                 visita = p["visita_csv"]
-                res = _calcular_prediccion_completa(liga, local, visita, ultimos_n=0)
+                fecha_p = (p.get("hora_utc") or "")[:10] or None
+                res = _calcular_prediccion_completa(liga, local, visita, ultimos_n=0, fecha_partido=fecha_p)
                 if not res:
                     return None
 
@@ -300,7 +342,7 @@ def generar_ticket_optimo(fecha: str = None):
                     if (
                         not m.get("alerta")
                         and 58.0 <= prob <= 88.0
-                        and cuota_est >= 1.22
+                        and cuota_est >= 1.25
                         and "12 (" not in nom
                     ):
                         mejor_pick = {**m, "cuota_estimada": cuota_est}
@@ -320,6 +362,10 @@ def generar_ticket_optimo(fecha: str = None):
                     "cuota_estimada": mejor_pick["cuota_estimada"],
                     "perfil_ticket": mejor_pick.get("perfil_ticket", "ESTANDAR"),
                     "marcador_previsto": res["esperados"]["marcador_probable"],
+                    "descanso_local": (res["stats_local"].get("descanso") or {}).get("dias_descanso"),
+                    "descanso_visita": (res["stats_visita"].get("descanso") or {}).get("dias_descanso"),
+                    "forma_pond_local": (res["stats_local"].get("forma_ponderada") or {}).get("indice_forma_ajustada"),
+                    "forma_pond_visita": (res["stats_visita"].get("forma_ponderada") or {}).get("indice_forma_ajustada"),
                 }
             except Exception:
                 return None
@@ -422,7 +468,7 @@ def predecir_partido(liga: str, local: str, visita: str, ultimos_n: int = 0, fec
     if local == visita:
         raise HTTPException(status_code=400, detail="El equipo local y visitante deben ser distintos.")
     try:
-        res = _calcular_prediccion_completa(liga, local, visita, ultimos_n)
+        res = _calcular_prediccion_completa(liga, local, visita, ultimos_n, fecha_partido=fecha or None)
         if not res:
             raise HTTPException(status_code=404, detail="No hay suficientes datos para uno de los equipos.")
 

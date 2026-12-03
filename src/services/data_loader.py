@@ -3,6 +3,7 @@ import os
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import pandas as pd
 from src.config import (
     CACHE_DIR,
@@ -213,6 +214,160 @@ def cargar_datos_liga(nombre_liga: str) -> pd.DataFrame:
     return df
 
 
+def _calcular_dias_descanso(df_equipo: pd.DataFrame, fecha_referencia=None) -> dict:
+    """Calcula los días transcurridos desde el último partido registrado del equipo."""
+    base_default = {
+        "dias_descanso": None,
+        "ultimo_partido": None,
+        "estado_fatiga": "SIN_DATO",
+    }
+    if df_equipo is None or df_equipo.empty or "Date" not in df_equipo.columns:
+        return base_default
+
+    fechas = pd.to_datetime(df_equipo["Date"], errors="coerce", dayfirst=True).dropna()
+    if fechas.empty:
+        return base_default
+
+    ultima_fecha = fechas.max()
+    if fecha_referencia is None:
+        ref_dt = pd.Timestamp(datetime.now(timezone.utc).date())
+    else:
+        ref_dt = pd.to_datetime(fecha_referencia, errors="coerce")
+        if pd.isna(ref_dt):
+            ref_dt = pd.Timestamp(datetime.now(timezone.utc).date())
+
+    dias = max(int((ref_dt.normalize() - ultima_fecha.normalize()).days), 0)
+    if dias <= 3:
+        estado = "FATIGA_ALTA"
+    elif dias <= 6:
+        estado = "NORMAL"
+    else:
+        estado = "DESCANSADO"
+
+    return {
+        "dias_descanso": dias,
+        "ultimo_partido": ultima_fecha.strftime("%Y-%m-%d"),
+        "estado_fatiga": estado,
+    }
+
+
+def _mapa_fuerza_rivales(df: pd.DataFrame) -> dict[str, float]:
+    """Asigna un multiplicador de dificultad a cada rival según su rendimiento en la temporada."""
+    if df is None or df.empty:
+        return {}
+
+    df_sub = df
+    if "TempKey" in df.columns:
+        df_actual = df[df["TempKey"].isin(["2627", 2026])]
+        if not df_actual.empty:
+            df_sub = df_actual
+
+    pts_por_eq = {}
+    pj_por_eq = {}
+
+    for _, row in df_sub.iterrows():
+        h, a = str(row["HomeTeam"]).strip(), str(row["AwayTeam"]).strip()
+        try:
+            hg, ag = int(float(row["FTHG"])), int(float(row["FTAG"]))
+        except (ValueError, TypeError):
+            continue
+
+        pj_por_eq[h] = pj_por_eq.get(h, 0) + 1
+        pj_por_eq[a] = pj_por_eq.get(a, 0) + 1
+
+        if hg > ag:
+            pts_por_eq[h] = pts_por_eq.get(h, 0) + 3
+            pts_por_eq.setdefault(a, 0)
+        elif ag > hg:
+            pts_por_eq[a] = pts_por_eq.get(a, 0) + 3
+            pts_por_eq.setdefault(h, 0)
+        else:
+            pts_por_eq[h] = pts_por_eq.get(h, 0) + 1
+            pts_por_eq[a] = pts_por_eq.get(a, 0) + 1
+
+    if not pj_por_eq:
+        return {}
+
+    ppg_lista = []
+    for eq, pj in pj_por_eq.items():
+        ppg = pts_por_eq.get(eq, 0) / max(pj, 1)
+        ppg_lista.append((eq, ppg))
+
+    ppg_lista.sort(key=lambda x: x[1], reverse=True)
+    n_eq = len(ppg_lista)
+    tercio = max(n_eq // 3, 1)
+
+    pesos_rival = {}
+    for idx, (eq, _) in enumerate(ppg_lista):
+        if idx < tercio:
+            pesos_rival[eq] = 1.20
+        elif idx >= n_eq - tercio and n_eq >= 6:
+            pesos_rival[eq] = 0.85
+        else:
+            pesos_rival[eq] = 1.00
+
+    return pesos_rival
+
+
+def _calcular_forma_ponderada_rival(
+    df_equipo: pd.DataFrame,
+    equipo_busqueda: str,
+    mapa_fuerza: dict[str, float],
+    ultimos_n: int = 5,
+) -> dict:
+    """Evalúa los últimos N partidos ponderando el resultado por el nivel del rival enfrentado."""
+    if df_equipo is None or df_equipo.empty:
+        return {
+            "partidos_evaluados": 0,
+            "racha_str": "",
+            "puntos_reales": 0,
+            "puntos_ajustados": 0.0,
+            "indice_forma_ajustada": 0.0,
+        }
+
+    df_ord = df_equipo.copy()
+    if "Date" in df_ord.columns:
+        df_ord["_f"] = pd.to_datetime(df_ord["Date"], errors="coerce", dayfirst=True)
+        df_ord = df_ord.sort_values("_f", ascending=True).drop(columns=["_f"])
+
+    recientes = df_ord.tail(ultimos_n)
+    letras = []
+    pts_reales = 0
+    pts_ajustados = 0.0
+    max_ajustado = 0.0
+
+    for _, row in recientes.iterrows():
+        es_loc = (row["HomeTeam"] == equipo_busqueda)
+        gf = float(row["FTHG"] if es_loc else row["FTAG"])
+        gc = float(row["FTAG"] if es_loc else row["FTHG"])
+        rival = str(row["AwayTeam"] if es_loc else row["HomeTeam"]).strip()
+        mult_rival = mapa_fuerza.get(rival, 1.00)
+
+        if gf > gc:
+            pts_base = 3
+            letras.append("G")
+        elif gf == gc:
+            pts_base = 1
+            letras.append("E")
+        else:
+            pts_base = 0
+            letras.append("P")
+
+        pts_reales += pts_base
+        pts_ajustados += pts_base * mult_rival
+        max_ajustado += 3.0 * mult_rival
+
+    indice = round((pts_ajustados / max_ajustado) * 100, 1) if max_ajustado > 0 else 0.0
+
+    return {
+        "partidos_evaluados": len(recientes),
+        "racha_str": "-".join(letras),
+        "puntos_reales": pts_reales,
+        "puntos_ajustados": round(pts_ajustados, 2),
+        "indice_forma_ajustada": indice,
+    }
+
+
 def _buscar_club_en_ligas_domesticas(equipo: str):
     """Busca el historial doméstico completo (goles, tiros, córners) de un club en los CSV europeos."""
     norm = _normalizar_texto(equipo)
@@ -308,7 +463,13 @@ def _resumir_subconjunto_ponderado(df_sub: pd.DataFrame, equipo: str, tiene_stat
     }
 
 
-def obtener_perfil_completo_equipo(df: pd.DataFrame, equipo: str, es_local_hoy: bool = True, ultimos_n: int = 0):
+def obtener_perfil_completo_equipo(
+    df: pd.DataFrame,
+    equipo: str,
+    es_local_hoy: bool = True,
+    ultimos_n: int = 0,
+    fecha_referencia=None,
+):
     nombre_liga = df.attrs.get("nombre_liga", "")
     espn_id, logo_url = obtener_info_espn_equipo(nombre_liga, equipo)
 
@@ -356,6 +517,14 @@ def obtener_perfil_completo_equipo(df: pd.DataFrame, equipo: str, es_local_hoy: 
             "logo": logo_url,
             "racha": ["E", "P", "G", "P", "E"],
             "tiene_stats_avanzadas": True,
+            "descanso": {"dias_descanso": None, "ultimo_partido": None, "estado_fatiga": "SIN_DATO"},
+            "forma_ponderada": {
+                "partidos_evaluados": 0,
+                "racha_str": "E-P-G-P-E",
+                "puntos_reales": 0,
+                "puntos_ajustados": 0.0,
+                "indice_forma_ajustada": 40.0,
+            },
             "general": base_previa,
             "local": base_previa,
             "visita": base_previa,
@@ -373,6 +542,10 @@ def obtener_perfil_completo_equipo(df: pd.DataFrame, equipo: str, es_local_hoy: 
         gf = row["FTHG"] if es_loc else row["FTAG"]
         gc = row["FTAG"] if es_loc else row["FTHG"]
         racha.append("G" if gf > gc else ("E" if gf == gc else "P"))
+
+    info_descanso = _calcular_dias_descanso(todos, fecha_referencia=fecha_referencia)
+    mapa_rivales = _mapa_fuerza_rivales(df_trabajo)
+    info_forma_pond = _calcular_forma_ponderada_rival(todos, equipo_busqueda, mapa_rivales, ultimos_n=5)
 
     if ultimos_n and ultimos_n > 0:
         df_gen = todos.tail(ultimos_n)
@@ -407,6 +580,8 @@ def obtener_perfil_completo_equipo(df: pd.DataFrame, equipo: str, es_local_hoy: 
         "logo": logo_url,
         "racha": racha,
         "tiene_stats_avanzadas": tiene_avanzadas,
+        "descanso": info_descanso,
+        "forma_ponderada": info_forma_pond,
         "general": res_gen,
         "local": res_loc,
         "visita": res_vis,

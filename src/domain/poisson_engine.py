@@ -57,7 +57,6 @@ def _generar_lineas_dinamicas_equipo(nombre_eq: str, lam_corners: float, lam_tir
     """Ajusta las líneas de córners y tiros al arco al rango comercial real que abre Betano."""
     mercados = {}
 
-    # Escala dinámica de Córners (Betano sube el piso cuando el equipo es dominante)
     if lam_corners >= 5.6:
         lineas_c = [4.5, 5.5, 6.5]
     elif lam_corners >= 4.4:
@@ -68,7 +67,6 @@ def _generar_lineas_dinamicas_equipo(nombre_eq: str, lam_corners: float, lam_tir
     for lc in lineas_c:
         mercados[f"{nombre_eq} +{lc} Córners"] = prob_mas_de(lc, lam_corners)
 
-    # Escala dinámica de Tiros al Arco (Betano abre +6.5/+7.5/+8.5 para ataques élite)
     if lam_tiros >= 6.8:
         lineas_t = [6.5, 7.5, 8.5]
     elif lam_tiros >= 5.3:
@@ -91,7 +89,6 @@ def _aplicar_filtro_coherencia(probabilidades: dict, lam_goles_l: float, lam_gol
     muestras_l = stats_l.get("partidos_jugados", 10)
     muestras_v = stats_v.get("partidos_jugados", 10)
 
-    # Si un equipo tiene dominio claro en goles esperados, bloquear la doble oportunidad del rival
     if diff_goles >= 0.75:
         probs.pop("X2 (Visita o Empate)", None)
         probs.pop("2 (Gana Visita)", None)
@@ -99,13 +96,58 @@ def _aplicar_filtro_coherencia(probabilidades: dict, lam_goles_l: float, lam_gol
         probs.pop("1X (Local o Empate)", None)
         probs.pop("1 (Gana Local)", None)
 
-    # Si alguno de los dos equipos casi no tiene muestra real en CSV (<3 partidos), evitar 1X/X2 engañoso
     if muestras_l < 3 or muestras_v < 3:
         if abs(diff_goles) < 0.45:
             probs.pop("1X (Local o Empate)", None)
             probs.pop("X2 (Visita o Empate)", None)
 
     return probs
+
+
+def _calcular_multiplicadores_contexto(stats_local: dict, stats_visita: dict) -> tuple[float, float, str | None]:
+    """Calcula un multiplicador conservador por brecha de descanso y forma ajustada por rival."""
+    mult_l = 1.0
+    mult_v = 1.0
+    notas = []
+
+    desc_l = stats_local.get("descanso") or {}
+    desc_v = stats_visita.get("descanso") or {}
+    dl = desc_l.get("dias_descanso")
+    dv = desc_v.get("dias_descanso")
+
+    if dl is not None and dv is not None and abs(dl - dv) >= 3:
+        if dl < dv:
+            mult_l *= 0.96
+            mult_v *= 1.02
+            notas.append(f"ventaja de descanso para {stats_visita.get('equipo')} ({dv}d vs {dl}d)")
+        else:
+            mult_v *= 0.96
+            mult_l *= 1.02
+            notas.append(f"ventaja de descanso para {stats_local.get('equipo')} ({dl}d vs {dv}d)")
+    else:
+        if desc_l.get("estado_fatiga") == "FATIGA_ALTA" and dl is not None:
+            mult_l *= 0.98
+            notas.append(f"{stats_local.get('equipo')} con {dl}d de descanso")
+        if desc_v.get("estado_fatiga") == "FATIGA_ALTA" and dv is not None:
+            mult_v *= 0.98
+            notas.append(f"{stats_visita.get('equipo')} con {dv}d de descanso")
+
+    forma_l = (stats_local.get("forma_ponderada") or {}).get("indice_forma_ajustada")
+    forma_v = (stats_visita.get("forma_ponderada") or {}).get("indice_forma_ajustada")
+    if forma_l is not None and forma_v is not None and abs(forma_l - forma_v) >= 25.0:
+        if forma_l > forma_v:
+            mult_l *= 1.03
+            mult_v *= 0.98
+            notas.append(f"forma ajustada superior en {stats_local.get('equipo')} ({forma_l}% vs {forma_v}%)")
+        else:
+            mult_v *= 1.03
+            mult_l *= 0.98
+            notas.append(f"forma ajustada superior en {stats_visita.get('equipo')} ({forma_v}% vs {forma_l}%)")
+
+    mult_l = round(max(min(mult_l, 1.07), 0.93), 4)
+    mult_v = round(max(min(mult_v, 1.07), 0.93), 4)
+    alerta = ("Contexto físico/forma: " + "; ".join(notas) + ".") if notas else None
+    return mult_l, mult_v, alerta
 
 
 def _redactar_claves_deportivas(
@@ -116,6 +158,7 @@ def _redactar_claves_deportivas(
     ctx: dict,
     es_torneo_intl: bool,
     factores_aprendidos: dict = None,
+    alerta_contexto: str | None = None,
 ) -> dict:
     ctx_l = (ctx or {}).get("local")
     ctx_v = (ctx or {}).get("visita")
@@ -170,13 +213,16 @@ def _redactar_claves_deportivas(
                 "⚠️ Alerta Bet Builder: Alta proyección de córners y ritmo ofensivo; evita combinar con 'Menos de 3.5 / 4.5 Goles'."
             )
 
-    return {
+    claves = {
         "clasificacion": linea_tabla,
         "dinamica": dinamica,
         "historial": clave_h2h,
         "tendencia": tendencia,
         "alerta_correlacion": " | ".join(alertas),
     }
+    if alerta_contexto:
+        claves["alerta_contexto_fisico_forma"] = alerta_contexto
+    return claves
 
 
 def generar_prediccion_2026(
@@ -197,7 +243,6 @@ def generar_prediccion_2026(
     if stats_local.get("pct_clean_sheet", 0) >= 42:
         lam_goles_v *= 0.90
 
-    # Solo penalizar al visitante en torneo internacional si no es claramente superior al local
     if es_torneo_intl and lam_goles_v <= (lam_goles_l * 1.25):
         lam_goles_v *= 0.88
 
@@ -206,6 +251,10 @@ def generar_prediccion_2026(
             lam_goles_l *= contexto["local"].get("factor_urgencia", 1.0)
         if contexto.get("visita"):
             lam_goles_v *= contexto["visita"].get("factor_urgencia", 1.0)
+
+    mult_ctx_l, mult_ctx_v, alerta_contexto = _calcular_multiplicadores_contexto(stats_local, stats_visita)
+    lam_goles_l *= mult_ctx_l
+    lam_goles_v *= mult_ctx_v
 
     if factores_aprendidos:
         lam_goles_l *= factores_aprendidos.get("mult_goles_local", 1.0)
@@ -285,14 +334,13 @@ def generar_prediccion_2026(
             "Más de 3.5 Tarjetas": prob_mas_de(3.5, lam_tarjetas_total),
         })
 
-        # Líneas dinámicas ajustadas al nivel real de cada equipo en Betano
         probabilidades.update(_generar_lineas_dinamicas_equipo(stats_local["equipo"], lam_corners_l, lam_tiros_l, True))
         probabilidades.update(_generar_lineas_dinamicas_equipo(stats_visita["equipo"], lam_corners_v, lam_tiros_v, False))
 
     probabilidades = _aplicar_filtro_coherencia(probabilidades, lam_goles_l, lam_goles_v, stats_local, stats_visita)
 
     claves_deportivas = _redactar_claves_deportivas(
-        stats_local, stats_visita, esperados, h2h, contexto, es_torneo_intl, factores_aprendidos
+        stats_local, stats_visita, esperados, h2h, contexto, es_torneo_intl, factores_aprendidos, alerta_contexto
     )
 
     return {

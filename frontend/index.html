@@ -462,6 +462,41 @@
             overflow-wrap: anywhere;
         }
 
+        .ctx-chips {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 5px;
+        }
+
+        .ctx-tag {
+            font-size: 0.7rem;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 6px;
+            background: rgba(148, 163, 184, 0.14);
+            color: #cbd5e1;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+
+        .ctx-tag.fatiga-alta {
+            background: rgba(239, 68, 68, 0.16);
+            color: #fca5a5;
+            border-color: rgba(239, 68, 68, 0.35);
+        }
+
+        .ctx-tag.descansado {
+            background: rgba(16, 185, 129, 0.15);
+            color: #6ee7b7;
+            border-color: rgba(16, 185, 129, 0.3);
+        }
+
+        .ctx-tag.forma {
+            background: rgba(56, 189, 248, 0.14);
+            color: #7dd3fc;
+            border-color: rgba(56, 189, 248, 0.3);
+        }
+
         .racha-dots {
             display: flex;
             gap: 5px;
@@ -976,6 +1011,7 @@
                     <div class="hero-team">
                         <img id="heroLogoL" src="" alt="" onerror="this.style.display='none'">
                         <h3 id="heroNameL">Local</h3>
+                        <div class="ctx-chips" id="ctxChipsL"></div>
                         <div class="racha-dots" id="rachaL"></div>
                     </div>
 
@@ -987,6 +1023,7 @@
                     <div class="hero-team">
                         <img id="heroLogoV" src="" alt="" onerror="this.style.display='none'">
                         <h3 id="heroNameV">Visitante</h3>
+                        <div class="ctx-chips" id="ctxChipsV"></div>
                         <div class="racha-dots" id="rachaV"></div>
                     </div>
                 </div>
@@ -1001,6 +1038,7 @@
                 </div>
                 <div class="context-lines" id="contextLines"></div>
                 <div class="context-alert" id="contextAlert" style="display:none;"></div>
+                <div class="context-alert" id="contextFisicoAlert" style="display:none;"></div>
                 <div class="context-alert" id="contextVisitaAlert" style="display:none;"></div>
             </div>
 
@@ -1046,6 +1084,7 @@
     </div>
 
 <script>
+    const ENTIDAD_COMILLA_SIMPLE = '&#' + '39;';
     let fechaSeleccionada = '';
     let partidoActual = { liga: '', local: '', visita: '', hora: 'VS', logoL: '', logoV: '', fecha: '' };
     let ventanaActual = 0;
@@ -1062,11 +1101,34 @@
 
     function escaparHtml(txt) {
         return String(txt || '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
+            .replace(/&/g, '&')
+            .replace(/</g, '<')
+            .replace(/>/g, '>')
+            .replace(/"/g, '"')
+            .replace(/'/g, ENTIDAD_COMILLA_SIMPLE);
+    }
+
+    function formatearCuota2Dec(val) {
+        const num = Number(val);
+        return Number.isFinite(num) ? num.toFixed(2) : '-';
+    }
+
+    function normalizarNombreEq(txt) {
+        return String(txt || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .trim();
+    }
+
+    function esMercadoGolVisitaConRiesgo(mercadoNombre, alertaVisita, nombreVisita) {
+        if (!alertaVisita) return false;
+        const nomNorm = normalizarNombreEq(mercadoNombre);
+        const visNorm = normalizarNombreEq(nombreVisita);
+        const tieneMas05Gol = nomNorm.includes('+0.5 goles');
+        if (!tieneMas05Gol) return false;
+        if (visNorm && nomNorm.includes(visNorm)) return true;
+        return nomNorm.includes('visita');
     }
 
     function formatearFechaAPI(dateObj) {
@@ -1140,7 +1202,7 @@
                         </div>
                         <div class="ticket-leg-pick">
                             <span style="color:var(--emerald);">✓ ${escaparHtml(s.mercado)}</span>
-                            <span>${s.probabilidad}% <span style="color:var(--text-secondary); font-weight:500;">(~${s.cuota_estimada})</span></span>
+                            <span>${s.probabilidad}% <span style="color:var(--text-secondary); font-weight:500;">(~${formatearCuota2Dec(s.cuota_estimada)})</span></span>
                         </div>
                     </div>
                 `).join('');
@@ -1149,7 +1211,7 @@
                     <div class="ticket-box">
                         <div class="ticket-box-head">
                             <span style="font-weight:800; font-size:0.9rem;">${escaparHtml(titulo)}</span>
-                            <span class="ticket-badge">Cuota Est: ${combo.cuota_combinada_est}x • Prob: ${combo.probabilidad_conjunta}%</span>
+                            <span class="ticket-badge">Cuota Est: ${formatearCuota2Dec(combo.cuota_combinada_est)}x • Prob: ${combo.probabilidad_conjunta}%</span>
                         </div>
                         ${legsHtml}
                     </div>
@@ -1358,6 +1420,25 @@
         }
     }
 
+    function renderChipsContexto(stats) {
+        const desc = stats?.descanso || {};
+        const fp = stats?.forma_ponderada || {};
+        const tags = [];
+
+        if (desc.dias_descanso !== null && desc.dias_descanso !== undefined) {
+            const claseDesc = desc.estado_fatiga === 'FATIGA_ALTA'
+                ? 'fatiga-alta'
+                : (desc.estado_fatiga === 'DESCANSADO' ? 'descansado' : '');
+            tags.push(`<span class="ctx-tag ${claseDesc}">Desc: ${escaparHtml(desc.dias_descanso)}d</span>`);
+        }
+
+        if (fp.indice_forma_ajustada !== null && fp.indice_forma_ajustada !== undefined) {
+            tags.push(`<span class="ctx-tag forma">Forma aj.: ${escaparHtml(fp.indice_forma_ajustada)}%</span>`);
+        }
+
+        return tags.join('');
+    }
+
     function renderizarAnalisis() {
         const d = prediccionData || {};
         const sl = d.stats_local || {};
@@ -1374,6 +1455,9 @@
             imgV.src = urlSegura(sv.logo);
             imgV.style.display = 'block';
         }
+
+        document.getElementById('ctxChipsL').innerHTML = renderChipsContexto(sl);
+        document.getElementById('ctxChipsV').innerHTML = renderChipsContexto(sv);
 
         document.getElementById('rachaL').innerHTML = (Array.isArray(sl.racha) ? sl.racha : []).map(r => `<span class="dot dot-${escaparHtml(r)}">${escaparHtml(r)}</span>`).join('');
         document.getElementById('rachaV').innerHTML = (Array.isArray(sv.racha) ? sv.racha : []).map(r => `<span class="dot dot-${escaparHtml(r)}">${escaparHtml(r)}</span>`).join('');
@@ -1407,6 +1491,14 @@
             alertBox.style.display = 'block';
         } else {
             alertBox.style.display = 'none';
+        }
+
+        const fisicoAlertBox = document.getElementById('contextFisicoAlert');
+        if (cl.alerta_contexto_fisico_forma) {
+            fisicoAlertBox.textContent = `⏱️ ${cl.alerta_contexto_fisico_forma}`;
+            fisicoAlertBox.style.display = 'block';
+        } else {
+            fisicoAlertBox.style.display = 'none';
         }
 
         const visitaAlertBox = document.getElementById('contextVisitaAlert');
@@ -1483,7 +1575,29 @@
     }
 
     function renderizarBarrasPoisson() {
-        const mercados = Array.isArray(prediccionData?.mercados) ? prediccionData.mercados : [];
+        const mercadosRaw = Array.isArray(prediccionData?.mercados) ? prediccionData.mercados : [];
+        const cl = prediccionData?.contexto_deportivo || prediccionData?.claves_deportivas || {};
+        const alertaVisitaGlobal = cl.alerta_riesgo_visita || '';
+        const nombreVisitaActual = prediccionData?.stats_visita?.equipo || partidoActual?.visita || '';
+
+        const mercados = mercadosRaw.map(item => {
+            if (!item.alerta && esMercadoGolVisitaConRiesgo(item.mercado, alertaVisitaGlobal, nombreVisitaActual)) {
+                const probAjustada = Number((Number(item.probabilidad || 0) * 0.90).toFixed(1));
+                const probDec = Math.max(Math.min(probAjustada / 100, 0.99), 0.01);
+                const cuotaJustaAdj = Number((1 / probDec).toFixed(2));
+                const cuotaMinAdj = Number((1 / Math.max(probDec - 0.06, 0.05)).toFixed(2));
+                return {
+                    ...item,
+                    probabilidad: probAjustada,
+                    cuota_justa: cuotaJustaAdj,
+                    cuota_minima_ev: cuotaMinAdj,
+                    perfil_ticket: 'ESTANDAR',
+                    alerta: alertaVisitaGlobal,
+                };
+            }
+            return item;
+        });
+
         const filtrados = mercados.filter(m => {
             const nom = String(m.mercado || '').toLowerCase();
             if (catActual === 'valor') {
@@ -1518,7 +1632,7 @@
 
             const badgeHtml = obtenerBadgePerfil(m);
             const evHtml = (m.cuota_minima_ev !== undefined && m.cuota_minima_ev !== null)
-                ? `<div class="prob-meta-ev">Cuota justa: <strong>${escaparHtml(m.cuota_justa ?? '-')}</strong> • Cuota mín. EV+: <strong>${escaparHtml(m.cuota_minima_ev)}</strong></div>`
+                ? `<div class="prob-meta-ev">Cuota justa: <strong>${escaparHtml(formatearCuota2Dec(m.cuota_justa))}</strong> • Cuota mín. EV+: <strong>${escaparHtml(formatearCuota2Dec(m.cuota_minima_ev))}</strong></div>`
                 : '';
             const alertaHtml = m.alerta
                 ? `<div class="prob-alerta-inline">${escaparHtml(m.alerta)}</div>`
